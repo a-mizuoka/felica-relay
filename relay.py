@@ -17,8 +17,8 @@ parser.add_argument('-l', '--log', action='store_true',
                     help='show nfc.clf log (debug)')
 parser.add_argument('-s', '--system-code',
                     help='polling system code (default: FFFF)', default='FFFF')
-parser.add_argument('-t', '--timeout', type=float, default=0.005,
-                    help='exchange timeout [s] (default: 0.005s)')
+parser.add_argument('-t', '--timeout', type=float, default=1.0,
+                    help='exchange timeout [s] (default: 1s)')
 parser.add_argument('--timeout-card', type=float,
                     help='card exchange timeout [s]')
 parser.add_argument('--timeout-reader', type=float,
@@ -35,6 +35,9 @@ parser.add_argument('--device-card',
                     help='card device')
 parser.add_argument('--device-reader',
                     help='reader device')
+parser.add_argument('--card-rcs300', action='store_true',
+                    help='use an RC-S300 (instead of RC-S380) on the card\n'
+                         'reader side (emulator side stays RC-S380)')
 parser.add_argument('--fast-device-detection', action='store_true',
                     help='an experimental feature')
 parser.add_argument('--ignore-polling', action='store_true',
@@ -89,8 +92,15 @@ CONTINUE_EMULATION = args.continue_emulation
 
 DEVICE_CARD = args.device_card
 DEVICE_READER = args.device_reader
+CARD_RCS300 = args.card_rcs300
 
-if DEVICE_CARD or DEVICE_READER:
+if CARD_RCS300:
+    from rcs300 import RCS300, RCS300Error
+    # Card side is an RC-S300 driven over libusb; only the emulator side needs
+    # an explicit nfcpy device.
+    if DEVICE_CARD:
+        print('--device-card is ignored with --card-rcs300')
+elif DEVICE_CARD or DEVICE_READER:
     if not (DEVICE_CARD and DEVICE_READER):
         print('Specific both devices for now')
         exit(-1)
@@ -122,7 +132,32 @@ def disablelogging():
 
 
 # Card <-> [ R/W <-> relay <-> Emu ] <-> Reader/Writer
-if DEVICE_CARD or DEVICE_READER:
+if CARD_RCS300:
+    # The card side is the RC-S300 (opened directly in the loop below); here we
+    # only need to locate the RC-S380 that acts as the emulator side.
+    device_r = None
+    if DEVICE_READER:
+        device_e = DEVICE_READER
+    else:
+        print('Scanning Devices...')
+        device_e = None
+        break_ = False
+        for b in range(1, 10):
+            for d in range(50):
+                device = f'usb:{b:03d}:{d:03d}'
+                try:
+                    nfc.ContactlessFrontend(device).close()
+                    device_e = device
+                    break_ = True
+                    break
+                except OSError:
+                    pass
+            if break_:
+                break
+        if device_e is None:
+            print('No RC-S380 (emulator) Device')
+            exit(-1)
+elif DEVICE_CARD or DEVICE_READER:
     device_r, device_e = DEVICE_CARD, DEVICE_READER
 else:
     if FAST_DEVICE_DETECTION:
@@ -170,37 +205,63 @@ else:
         device_r, device_e = devices
 
 
-print('DEVICE CARD\t', device_r)
+print('DEVICE CARD\t', 'RC-S300 (libusb)' if CARD_RCS300 else device_r)
 print('DEVICE READER\t', device_e)
 
 if LOG:
     enablelogging()
 
 while True:
-    clf_r = nfc.ContactlessFrontend(device_r)
     clf_e = nfc.ContactlessFrontend(device_e)
 
-    target_r = clf_r.sense(RemoteTarget("212F"))
+    if CARD_RCS300:
+        card = RCS300()
 
-    if target_r is None:
-        print('No Card')
-        exit(-1)
+        try:  # Polling doubles as card detection for the RC-S300.
+            idm, pmm, sys = card.poll(
+                system_code=system_code, request_code=1, timeout=2.0)
+        except (RCS300Error, TimeoutError):
+            print('No Card')
+            card.close()
+            clf_e.close()
+            if CONTINUE_EMULATION:
+                continue  # keep waiting for a card instead of quitting
+            exit(-1)
 
-    print('target_r', target_r)
-
-    tag_r = nfc.tag.activate(clf_r, target_r)
-
-    print('Tag', tag_r)
-
-    if isinstance(tag_r, nfc.tag.tt3_sony.FelicaStandard):
         print('Request System Code')
-        for sys in tag_r.request_system_code():
-            print('%04x' % sys, end=' ')
+        for s in card.request_system_code():
+            print('%04x' % s, end=' ')
         print()
 
-    print('Polling to %02x' % system_code)
+        card_exchange = card.exchange
+        card_close = card.close
+    else:
+        clf_r = nfc.ContactlessFrontend(device_r)
 
-    idm, pmm, sys = tag_r.polling(system_code=system_code, request_code=1)
+        target_r = clf_r.sense(RemoteTarget("212F"))
+
+        if target_r is None:
+            print('No Card')
+            exit(-1)
+
+        print('target_r', target_r)
+
+        tag_r = nfc.tag.activate(clf_r, target_r)
+
+        print('Tag', tag_r)
+
+        if isinstance(tag_r, nfc.tag.tt3_sony.FelicaStandard):
+            print('Request System Code')
+            for sys in tag_r.request_system_code():
+                print('%04x' % sys, end=' ')
+            print()
+
+        idm, pmm, sys = tag_r.polling(system_code=system_code, request_code=1)
+
+        card_exchange = clf_r.exchange
+        card_close = clf_r.close
+
+    print('Polling to %02x' % system_code)
 
     print('idm pmm sys')
     print('<>', json.dumps(
@@ -237,11 +298,9 @@ while True:
         print(time(), end='\t')
     print('<<', rsp_e.hex())
 
-    idm = int.from_bytes(tag_r.idm, "big")
-
     while True:
         try:  # Card <-> my R/W
-            rsp_r = clf_r.exchange(rsp_e, TIMEOUT_R)
+            rsp_r = card_exchange(rsp_e, TIMEOUT_R)
             if REPLACE:
                 if REPLACE[0] in rsp_r.hex():
                     print('Replaced')
@@ -287,8 +346,8 @@ while True:
             print('Exchange Finished')
             break
 
-    clf_r.close()
+    card_close()
     clf_e.close()
-    
+
     if not CONTINUE_EMULATION:
         break
